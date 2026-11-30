@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-__version__ = "4.7"
+__version__ = "4.8"
 __doc__ = (
     f"Multi-AI Quota Monitor (v{__version__}): "
     "loeb AI-tööriistade kvoodiseisu ja kirjutab kvoot.json + kvoot.html."
@@ -1117,7 +1117,7 @@ def _render_pools(
     lead_limit: float,
     is_stale: bool,
 ) -> str:
-    """Renderdab allika alamkogumid (nt Antigravity Gemini, Claude & GPT, Argon)."""
+    """Renderdab allika alamkogumid (nt Antigravity Gemini Models, Claude and GPT models)."""
     parts: list[str] = []
     for pool in pools.values():
         if not isinstance(pool, dict):

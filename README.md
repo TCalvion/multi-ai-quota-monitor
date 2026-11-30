@@ -34,8 +34,8 @@ One page, one bar per quota window. The 50 % mark stops automated workers, the 7
    - If the freshest source is missing one window (e.g., 5h or weekly), the missing window is filled from a fresher-than-stale fallback source if available; otherwise the source status becomes `unknown` (`null` gate).
 3. **Antigravity**
    - Queries a running local Antigravity language server process at `127.0.0.1` (disabling proxies and HTTP redirects).
-   - Reads `--csrf_token` from process command line into memory only; never writes the token or local port into cache files, JSON output, logs, or error messages.
-   - Reports per-pool usage (`pools`, e.g., Gemini, Claude & GPT, Argon) and evaluates the maximum across pools.
+   - For Antigravity 2.34+, discovers local server metadata (`pid`, `httpsPort`, `httpPort`, `csrfToken`) from `~/.gemini/antigravity/daemon/hub_*.json` into memory only, verifying that the PID belongs to a live Antigravity language server and that at least one hub port is actually listened on by that exact PID. When multiple live instances exist, candidates are tried in order (newest first) until a valid quota response is received; older Antigravity versions (`--csrf_token` on process command line) remain supported as a fallback. The token and local port are never written to cache files, JSON output, logs, or error messages.
+   - Reports per-pool usage (`pools`, e.g., Gemini Models, Claude and GPT models) and evaluates the maximum across pools.
    - If the language server is not running, falls back to the last-known cache in `~/.kvoot/kvoot_antigravity_last.json` (also reading legacy `.tc-kvoot/kvoot_antigravity_viimane.json` during migration).
 
 ## Usage
@@ -245,7 +245,7 @@ No Python or HTML code changes are needed to add a language:
 
 ## Known Limits
 
-- **Antigravity:** relies on undocumented local language-server endpoints (`RetrieveUserQuotaSummary`, `GetUserStatus`, `GetCommandModelConfigs`) and process command-line flags (`--csrf_token`). An IDE update can change or break these at any time, in which case the monitor falls back to cache or reports `available: false` (`server_no_response` / `no_quota_data`).
+- **Antigravity:** relies on undocumented local language-server endpoints (`RetrieveUserQuotaSummary`, `GetUserStatus`, `GetCommandModelConfigs`), local daemon discovery files (`~/.gemini/antigravity/daemon/hub_*.json`), and legacy command-line flags (`--csrf_token`). An IDE update can change or break these at any time, in which case the monitor falls back to cache or reports `available: false` (`server_no_response` / `no_quota_data`).
 - **Claude `/usage`:** parses the interactive terminal UI of `claude /usage`. If Claude Code changes its terminal layout or labels, the parser intentionally fails closed (`parse_failed` or `missing_window` → `unknown` / exit `3`) instead of guessing numbers.
 - **Windows ↔ WSL:** `claude /usage` requires POSIX PTY (invoked via `wsl.exe` when running on Windows), and dynamic Windows profile detection from WSL assumes `cmd.exe` / `/mnt/c/Users` or `KVOOT_WIN_HOME`. When `cmd.exe` fails and multiple user profiles contain AI data, detection refuses to guess (`win_home_ambiguous`).
 - **Timezones on Windows:** Windows Python does not include an IANA timezone database unless `tzdata` is installed. `UTC`, `Europe/Tallinn`, and valid POSIX `TZ` rules have built-in DST support; other IANA names (in `KVOOT_TZ`, `timezone`, or `TZ`) require `pip install tzdata` (otherwise `timezone_unavailable` is reported and UTC is used; unparseable `TZ` values also report `timezone_unavailable` and use UTC). The built-in POSIX `TZ` parser follows the POSIX rule directly rather than relying on the Windows CRT (which uses US DST rules), so its result can differ from the system C runtime clock. Without `timezone` or `TZ` configured, Windows system time uses a fixed offset without DST (in `kvoot.html`, the browser-side timezone selector handles DST automatically).

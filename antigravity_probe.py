@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Antigravity kohaliku keeleserveri kvoodimõõdik (v4).
 
-Loeb töötava Antigravity keeleserveri protsessi käsurealt `--csrf_token`
-väärtuse AINULT mällu ja küsib kvooti AINULT aadressilt 127.0.0.1.
-Tokenit ei kirjutata faili, logisse, raportisse, testi ega veateatesse.
-Keelatud on Google'i sisselogimise varutee, Keychain/Credential Manager,
-`agy` sisselogimine ja mis tahes võrgupäring väljapoole 127.0.0.1.
+Antigravity >= 2.34 korral loeb kohaliku keeleserveri avastusfailidest
+`~/.gemini/antigravity/daemon/hub_*.json` (`csrfToken`, `httpsPort`, `httpPort`, `pid`)
+AINULT mällu, kontrollides kohustuslikult, et PID kuulub elavale Antigravity
+keeleserverile ja vähemalt üks faili portidest kuulub täpselt sellele PID-ile.
+Mitme elava instantsi korral proovitakse kandidaate järjekorras (uusim ees) kuni
+esimese kehtiva kvoodivastuseni; vanema Antigravity (< 2.34) varuteena loetakse
+`--csrf_token` protsessi käsurealt AINULT mällu. Päringud tehakse AINULT
+aadressile 127.0.0.1 (ilma proxy ja HTTP-suunamisteta). Tokenit ega porti ei
+kirjutata faili, logisse, raportisse, testi ega veateatesse. Keelatud on Google'i
+sisselogimise varutee, Keychain/Credential Manager, `agy` sisselogimine ja mis
+tahes võrgupäring väljapoole 127.0.0.1.
 
 Osaliselt porditud ja kohandatud ClaudeBarist (Apache-2.0, vt NOTICE ja
 LICENSES/Apache-2.0.txt): https://github.com/tddworks/ClaudeBar
@@ -24,11 +30,12 @@ import shlex
 import ssl
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
 from pathlib import Path
@@ -101,6 +108,7 @@ class AntigravityProcess:
     csrf_token: str
     extension_port: int | None = None
     koht: str = "kohalik"
+    https_port: int | None = None
 
 
 def mask_token(text: str, token: str | None = None) -> str:
@@ -111,6 +119,7 @@ def mask_token(text: str, token: str | None = None) -> str:
     out = re.sub(r"(--csrf_token(?:=|\s+))([^\s\"']+)", r"\1***", out)
     out = re.sub(r"(--extension_server_csrf_token(?:=|\s+))([^\s\"']+)", r"\1***", out)
     out = re.sub(r"(X-Codeium-Csrf-Token['\":\s]+)([^\s\"',}]+)", r"\1***", out, flags=re.IGNORECASE)
+    out = re.sub(r'(["\']?csrfToken["\']?\s*[:=]\s*["\']?)([^\s"\',}]+)', r"\1***", out, flags=re.IGNORECASE)
     return out
 
 
@@ -123,11 +132,11 @@ def _split_cmdline(cmdline: str | Sequence[str]) -> list[str]:
     return [str(a) for a in cmdline]
 
 
-def parse_antigravity_cmdline(cmdline: str | Sequence[str]) -> tuple[str, int | None] | None:
-    """Kontrollib, kas käsurida kuulub Antigravity keeleserverile ja eraldab (csrf_token, extension_port)."""
+def _is_antigravity_cmdline(cmdline: str | Sequence[str]) -> bool:
+    """Kontrollib, kas käsurida kuulub Antigravity keeleserverile."""
     args = _split_cmdline(cmdline)
     if not args:
-        return None
+        return False
     joined = " ".join(args)
     low = joined.lower().replace("\\", "/")
 
@@ -138,7 +147,74 @@ def parse_antigravity_cmdline(cmdline: str | Sequence[str]) -> tuple[str, int | 
         or "/antigravity/" in low
         or re.search(r"(^|/|\s)agy(\s|$)", low) is not None
     )
-    if not (is_ls and is_anti):
+    return is_ls and is_anti
+
+
+def _default_daemon_dir() -> Path:
+    """Vaikimisi tee kohaliku OS-i Antigravity keeleserveri daemon/hub_*.json kataloogile."""
+    return Path.home() / ".gemini" / "antigravity" / "daemon"
+
+
+def _valid_port(raw: Any) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        port = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return port if 1 <= port <= 65535 else None
+
+
+def _read_daemon_hub_files(daemon_dir: Path | str | None = None) -> list[tuple[float, AntigravityProcess]]:
+    """Loeb daemon/hub_*.json metaandmed ainult mällu (uusim ees, tokenit ei salvestata)."""
+    root = Path(daemon_dir) if daemon_dir is not None else _default_daemon_dir()
+    if not root.is_dir():
+        return []
+    try:
+        entries = list(root.glob("hub_*.json"))
+    except OSError:
+        return []
+
+    found: list[tuple[float, AntigravityProcess]] = []
+    for fp in entries:
+        try:
+            if not fp.is_file():
+                continue
+            mtime = fp.stat().st_mtime
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        pid_raw = raw.get("pid")
+        if isinstance(pid_raw, bool) or not isinstance(pid_raw, int) or pid_raw <= 0:
+            continue
+        tok_raw = raw.get("csrfToken")
+        if not isinstance(tok_raw, str) or not tok_raw.strip():
+            continue
+        https_port = _valid_port(raw.get("httpsPort"))
+        http_port = _valid_port(raw.get("httpPort"))
+        if https_port is None and http_port is None:
+            continue
+        found.append(
+            (
+                mtime,
+                AntigravityProcess(
+                    pid=pid_raw,
+                    csrf_token=tok_raw.strip(),
+                    extension_port=http_port,
+                    https_port=https_port,
+                ),
+            )
+        )
+    found.sort(key=lambda item: (-item[0], item[1].pid))
+    return found
+
+
+def parse_antigravity_cmdline(cmdline: str | Sequence[str]) -> tuple[str, int | None] | None:
+    """Kontrollib, kas käsurida kuulub Antigravity keeleserverile ja eraldab (csrf_token, extension_port)."""
+    args = _split_cmdline(cmdline)
+    if not args or not _is_antigravity_cmdline(args):
         return None
 
     token: str | None = None
@@ -164,12 +240,73 @@ def parse_antigravity_cmdline(cmdline: str | Sequence[str]) -> tuple[str, int | 
     return token, ext_port
 
 
-def find_antigravity_process_linux(proc_dir: Path | str = "/proc") -> AntigravityProcess | None:
-    """Leiab Linux/WSL /proc/*/cmdline alt töötava Antigravity keeleserveri."""
+_LAST_DISCOVERED = threading.local()
+
+
+def _hub_port_matches(cand: AntigravityProcess, listening_ports: Sequence[int]) -> bool:
+    """Kontrollib kohustuslikult, et vähemalt üks hub-kirje portidest kuulub antud PID-ile."""
+    if not listening_ports:
+        return False
+    port_set = set(listening_ports)
+    if cand.https_port is not None and cand.https_port in port_set:
+        return True
+    if cand.extension_port is not None and cand.extension_port in port_set:
+        return True
+    return False
+
+
+def _filter_hub_ports(
+    cand: AntigravityProcess,
+    listening_ports: Sequence[int],
+    koht: str,
+) -> AntigravityProcess | None:
+    """Seob hub-kandidaadi ainult tema PID-i tegelike kuulatavate portidega; mittesobiva jätab kõrvale."""
+    if not _hub_port_matches(cand, listening_ports):
+        return None
+    port_set = set(listening_ports)
+    https_port = cand.https_port if (cand.https_port is not None and cand.https_port in port_set) else None
+    http_port = cand.extension_port if (cand.extension_port is not None and cand.extension_port in port_set) else None
+    if https_port is None and http_port is None:
+        return None
+    return AntigravityProcess(
+        pid=cand.pid,
+        csrf_token=cand.csrf_token,
+        extension_port=http_port,
+        koht=koht,
+        https_port=https_port,
+    )
+
+
+def find_antigravity_processes_linux(
+    proc_dir: Path | str = "/proc",
+    daemon_dir: Path | str | None = None,
+) -> list[AntigravityProcess]:
+    """Leiab Linux/WSL töötavad Antigravity keeleserveri kandidaadid (järjestatult: valideeritud hub ees, siis käsurida)."""
     root = Path(proc_dir)
     if not root.exists():
-        return None
-    candidates: list[AntigravityProcess] = []
+        return []
+
+    # 1) Uuem Antigravity (>= 2.34): kohalik daemon/hub_<port>.json + kohustuslik elava PID-i ja pordi sidumine
+    validated_hub: list[tuple[float, AntigravityProcess]] = []
+    ports_cache: dict[int, list[int]] = {}
+    for mtime, cand in _read_daemon_hub_files(daemon_dir):
+        try:
+            raw = (root / str(cand.pid) / "cmdline").read_bytes()
+        except OSError:
+            continue
+        args = [a.decode("utf-8", errors="replace") for a in raw.split(b"\x00") if a]
+        if not _is_antigravity_cmdline(args):
+            continue
+        if cand.pid not in ports_cache:
+            ports_cache[cand.pid] = find_listening_ports_linux(cand.pid, proc_dir=root)
+        matched = _filter_hub_ports(cand, ports_cache[cand.pid], koht="wsl")
+        if matched is None:
+            continue
+        validated_hub.append((mtime, matched))
+    validated_hub.sort(key=lambda item: (-item[0], item[1].pid))
+
+    # 2) Varasem Antigravity (< 2.34): --csrf_token otse /proc/*/cmdline käsureal (varutee)
+    legacy_candidates: list[AntigravityProcess] = []
     for entry in root.iterdir():
         if not entry.name.isdigit():
             continue
@@ -181,7 +318,7 @@ def find_antigravity_process_linux(proc_dir: Path | str = "/proc") -> Antigravit
         parsed = parse_antigravity_cmdline(args)
         if parsed is not None:
             token, ext_port = parsed
-            candidates.append(
+            legacy_candidates.append(
                 AntigravityProcess(
                     pid=int(entry.name),
                     csrf_token=token,
@@ -189,10 +326,26 @@ def find_antigravity_process_linux(proc_dir: Path | str = "/proc") -> Antigravit
                     koht="wsl",
                 )
             )
-    if not candidates:
-        return None
-    candidates.sort(key=lambda p: p.pid)
-    return candidates[0]
+    legacy_candidates.sort(key=lambda p: p.pid)
+
+    ordered: list[AntigravityProcess] = []
+    seen: set[tuple[int, str, int | None, int | None]] = set()
+    for proc in [item[1] for item in validated_hub] + legacy_candidates:
+        sig = (proc.pid, proc.csrf_token, proc.https_port, proc.extension_port)
+        if sig not in seen:
+            seen.add(sig)
+            ordered.append(proc)
+    return ordered
+
+
+def find_antigravity_process_linux(
+    proc_dir: Path | str = "/proc",
+    daemon_dir: Path | str | None = None,
+) -> AntigravityProcess | None:
+    """Leiab Linux/WSL esimese valideeritud Antigravity keeleserveri (salvestades järjestatud kandidaadid lõime-lokaalselt)."""
+    procs = find_antigravity_processes_linux(proc_dir=proc_dir, daemon_dir=daemon_dir)
+    _LAST_DISCOVERED.linux = procs
+    return procs[0] if procs else None
 
 
 def find_listening_ports_linux(pid: int, proc_dir: Path | str = "/proc") -> list[int]:
@@ -237,14 +390,17 @@ def find_listening_ports_linux(pid: int, proc_dir: Path | str = "/proc") -> list
     return ports
 
 
-def find_antigravity_process_windows() -> AntigravityProcess | None:
-    """Leiab Windowsist töötava Antigravity keeleserveri protsessi (ainult mällu)."""
+def find_antigravity_processes_windows(daemon_dir: Path | str | None = None) -> list[AntigravityProcess]:
+    """Leiab Windowsist töötavad Antigravity keeleserveri kandidaadid (valideeritud hub ees, siis käsurida)."""
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    hub_entries = _read_daemon_hub_files(daemon_dir)
     ps_cmd = (
         "Get-CimInstance Win32_Process | "
-        "Where-Object { $_.CommandLine -and ($_.CommandLine -match 'csrf_token') -and "
-        "($_.Name -match 'language_server|agy' -or $_.CommandLine -match 'language_server|antigravity') } | "
-        "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
+        "Where-Object { $_.CommandLine -and ("
+        "(($_.CommandLine -match 'csrf_token') -and ($_.Name -match 'language_server|agy' -or $_.CommandLine -match 'language_server|antigravity')) "
+        "-or (($_.Name -match 'language_server') -and ($_.CommandLine -match 'antigravity'))"
+        ") } | "
+        "Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress"
     )
     try:
         proc = subprocess.run(
@@ -259,30 +415,34 @@ def find_antigravity_process_windows() -> AntigravityProcess | None:
             creationflags=creationflags,
         )
     except (OSError, subprocess.SubprocessError):
-        return None
+        return []
 
     stdout_text = (proc.stdout or "").strip()
     if proc.returncode != 0 or not stdout_text:
-        return None
+        return []
 
     try:
         raw = json.loads(stdout_text)
     except json.JSONDecodeError:
-        return None
+        return []
 
     rows = raw if isinstance(raw, list) else [raw]
-    candidates: list[AntigravityProcess] = []
+    alive_ls_pids: set[int] = set()
+    legacy_candidates: list[AntigravityProcess] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
         cmdline = row.get("CommandLine") or ""
+        name = str(row.get("Name") or "").lower()
         pid = row.get("ProcessId")
-        if not isinstance(pid, int):
+        if isinstance(pid, bool) or not isinstance(pid, int):
             continue
+        if name not in ("wsl.exe", "powershell.exe", "pwsh.exe") and _is_antigravity_cmdline(cmdline):
+            alive_ls_pids.add(pid)
         parsed = parse_antigravity_cmdline(cmdline)
         if parsed is not None:
             token, ext_port = parsed
-            candidates.append(
+            legacy_candidates.append(
                 AntigravityProcess(
                     pid=pid,
                     csrf_token=token,
@@ -290,10 +450,36 @@ def find_antigravity_process_windows() -> AntigravityProcess | None:
                     koht="windows",
                 )
             )
-    if not candidates:
-        return None
-    candidates.sort(key=lambda p: p.pid)
-    return candidates[0]
+
+    validated_hub: list[AntigravityProcess] = []
+    ports_cache: dict[int, list[int]] = {}
+    for _mtime, cand in hub_entries:
+        if cand.pid not in alive_ls_pids:
+            continue
+        if cand.pid not in ports_cache:
+            ports_cache[cand.pid] = find_listening_ports_windows(cand.pid)
+        matched = _filter_hub_ports(cand, ports_cache[cand.pid], koht="windows")
+        if matched is None:
+            continue
+        validated_hub.append(matched)
+
+    legacy_candidates.sort(key=lambda p: p.pid)
+
+    ordered: list[AntigravityProcess] = []
+    seen: set[tuple[int, str, int | None, int | None]] = set()
+    for p in validated_hub + legacy_candidates:
+        sig = (p.pid, p.csrf_token, p.https_port, p.extension_port)
+        if sig not in seen:
+            seen.add(sig)
+            ordered.append(p)
+    return ordered
+
+
+def find_antigravity_process_windows(daemon_dir: Path | str | None = None) -> AntigravityProcess | None:
+    """Leiab Windowsist esimese valideeritud Antigravity keeleserveri (salvestades järjestatud kandidaadid lõime-lokaalselt)."""
+    procs = find_antigravity_processes_windows(daemon_dir=daemon_dir)
+    _LAST_DISCOVERED.windows = procs
+    return procs[0] if procs else None
 
 
 def find_listening_ports_windows(pid: int) -> list[int]:
@@ -423,7 +609,16 @@ def _has_quota_payload(data: dict[str, Any]) -> bool:
 def _query_process(proc: AntigravityProcess, ports: Sequence[int]) -> tuple[dict[str, Any] | None, str | None, str | None]:
     """Küsib keeleserverilt kvooti 127.0.0.1 kaudu. Tagastab (json_data, endpoint, error)."""
     last_err: str | None = None
+    https_ports: list[int] = []
+    if proc.https_port is not None:
+        https_ports.append(proc.https_port)
     for port in ports:
+        if proc.https_port is not None and proc.extension_port is not None and port == proc.extension_port and port != proc.https_port:
+            continue
+        if port not in https_ports:
+            https_ports.append(port)
+
+    for port in https_ports:
         for endpoint in ENDPOINTS:
             try:
                 data = _post_localhost("https", port, endpoint, proc.csrf_token)
@@ -585,7 +780,7 @@ def _slug_pool_key(bucket_id: str, group_name: str) -> str:
         return "argon"
     if low_id.startswith("gemini-") or "gemini" in low_grp:
         return "gemini"
-    if low_id.startswith("3p-") or "claude" in low_grp:
+    if low_id.startswith("3p-") or "claude" in low_grp or "gpt" in low_grp:
         return "claude_gpt"
     slug = re.sub(r"[^a-z0-9]+", "_", low_grp).strip("_")
     return slug or "other"
@@ -912,48 +1107,120 @@ def parse_antigravity_response(
     }
 
 
-def _probe_raw_posix() -> dict[str, Any]:
-    proc = find_antigravity_process_linux()
-    if proc is None:
-        return {
-            "ok": False,
-            "reason_code": "server_not_running",
-            "reason_key": "ag_reason_not_running",
-            "reason": _msg("ag_reason_not_running"),
+def _mask_tokens(text: str, tokens: Sequence[str]) -> str:
+    out = mask_token(text)
+    for tok in tokens:
+        if tok:
+            out = mask_token(out, tok)
+    return out
+
+
+def _mask_part_tokens(part: dict[str, Any], tokens: Sequence[str]) -> dict[str, Any]:
+    out = dict(part)
+    args = out.get("args")
+    if isinstance(args, dict):
+        out["args"] = {
+            str(k): (_mask_tokens(v, tokens) if isinstance(v, str) else v)
+            for k, v in args.items()
         }
+    return out
+
+
+def _discover_candidates_linux() -> list[AntigravityProcess]:
+    _LAST_DISCOVERED.linux = None
+    first = find_antigravity_process_linux()
+    if first is None:
+        return []
+    cached = getattr(_LAST_DISCOVERED, "linux", None)
+    _LAST_DISCOVERED.linux = None
+    if isinstance(cached, list) and cached and cached[0] == first:
+        return list(cached)
+    return [first]
+
+
+def _discover_candidates_windows() -> list[AntigravityProcess]:
+    _LAST_DISCOVERED.windows = None
+    first = find_antigravity_process_windows()
+    if first is None:
+        return []
+    cached = getattr(_LAST_DISCOVERED, "windows", None)
+    _LAST_DISCOVERED.windows = None
+    if isinstance(cached, list) and cached and cached[0] == first:
+        return list(cached)
+    return [first]
+
+
+def _query_candidates(
+    candidates: Sequence[AntigravityProcess],
+    port_finder: Callable[[int], list[int]],
+) -> tuple[dict[str, Any] | None, str | None, str, dict[str, Any] | None, str | None, list[str]]:
+    """Proovib järjestatud kandidaate kuni esimese kehtiva kvoodivastuseni."""
+    tokens_to_mask: list[str] = []
+    if not candidates:
+        return (
+            None,
+            None,
+            "server_not_running",
+            {"key": "ag_reason_not_running"},
+            _msg("ag_reason_not_running"),
+            tokens_to_mask,
+        )
+
+    reason_code = "server_no_response"
+    last_part: dict[str, Any] | None = None
+    last_err: str | None = None
+
+    for proc in candidates:
+        if proc.csrf_token:
+            tokens_to_mask.append(proc.csrf_token)
+        try:
+            ports = port_finder(proc.pid)
+        except Exception as exc:
+            reason_code = "server_no_response"
+            clean_exc = _mask_tokens(str(exc), tokens_to_mask)
+            last_part = {"key": "ag_reason_query_failed", "args": {"err": clean_exc}}
+            last_err = _render_parts([last_part])
+            continue
+
+        if not ports and not proc.https_port and not proc.extension_port:
+            if last_part is None:
+                reason_code = "no_listening_ports"
+                last_part = {"key": "ag_reason_no_ports"}
+                last_err = _msg("ag_reason_no_ports")
+            continue
+
+        try:
+            payload, endpoint, q_err = _query_process(proc, ports)
+        except Exception as exc:
+            reason_code = "server_no_response"
+            clean_exc = _mask_tokens(str(exc), tokens_to_mask)
+            last_part = {"key": "ag_reason_query_failed", "args": {"err": clean_exc}}
+            last_err = _render_parts([last_part])
+            continue
+
+        if payload is not None:
+            return payload, endpoint, "", None, None, tokens_to_mask
+
+        reason_code = "server_no_response"
+        if q_err and q_err != _msg("ag_reason_no_response"):
+            clean_err = _mask_tokens(q_err, tokens_to_mask)
+            last_part = {"key": "ag_reason_query_failed", "args": {"err": clean_err}}
+            last_err = _render_parts([last_part])
+        else:
+            last_part = {"key": "ag_reason_no_response"}
+            last_err = _msg("ag_reason_no_response")
+
+    if last_part is None:
+        last_part = {"key": "ag_reason_no_response"}
+        last_err = _msg("ag_reason_no_response")
+    return None, None, reason_code, last_part, last_err, tokens_to_mask
+
+
+def _probe_raw_posix() -> dict[str, Any]:
     try:
-        ports = find_listening_ports_linux(proc.pid)
-        if not ports and not proc.extension_port:
-            return {
-                "ok": False,
-                "reason_code": "no_listening_ports",
-                "reason_key": "ag_reason_no_ports",
-                "reason": _msg("ag_reason_no_ports"),
-            }
-        payload, endpoint, err = _query_process(proc, ports)
-        if payload is None:
-            if err and err != _msg("ag_reason_no_response"):
-                clean_err = mask_token(err, proc.csrf_token)
-                return {
-                    "ok": False,
-                    "reason_code": "server_no_response",
-                    "reason_key": "ag_reason_query_failed",
-                    "reason_args": {"err": clean_err},
-                    "reason": _msg("ag_reason_query_failed", err=clean_err),
-                }
-            return {
-                "ok": False,
-                "reason_code": "server_no_response",
-                "reason_key": "ag_reason_no_response",
-                "reason": _msg("ag_reason_no_response"),
-            }
-        us = payload.get("userStatus")
-        if isinstance(us, dict):
-            us.pop("email", None)
-            us.pop("name", None)
-        return {"ok": True, "payload": payload, "endpoint": endpoint}
+        candidates = _discover_candidates_linux()
     except Exception as exc:
-        clean_err = mask_token(str(exc), proc.csrf_token)
+        clean_err = mask_token(str(exc))
         return {
             "ok": False,
             "reason_code": "server_no_response",
@@ -961,6 +1228,35 @@ def _probe_raw_posix() -> dict[str, Any]:
             "reason_args": {"err": clean_err},
             "reason": _msg("ag_reason_query_failed", err=clean_err),
         }
+    if not candidates:
+        return {
+            "ok": False,
+            "reason_code": "server_not_running",
+            "reason_key": "ag_reason_not_running",
+            "reason": _msg("ag_reason_not_running"),
+        }
+
+    payload, endpoint, reason_code, reason_part, err_text, tokens_to_mask = _query_candidates(
+        candidates,
+        find_listening_ports_linux,
+    )
+    if payload is None:
+        part = _mask_part_tokens(reason_part or {"key": "ag_reason_no_response"}, tokens_to_mask)
+        res: dict[str, Any] = {
+            "ok": False,
+            "reason_code": reason_code or "server_no_response",
+            "reason_key": str(part.get("key") or "ag_reason_no_response"),
+            "reason": _mask_tokens(err_text or _render_parts([part]), tokens_to_mask),
+        }
+        if isinstance(part.get("args"), dict) and part["args"]:
+            res["reason_args"] = dict(part["args"])
+        return res
+
+    us = payload.get("userStatus")
+    if isinstance(us, dict):
+        us.pop("email", None)
+        us.pop("name", None)
+    return {"ok": True, "payload": payload, "endpoint": endpoint}
 
 
 def _is_windows() -> bool:
@@ -987,31 +1283,25 @@ def read_antigravity_quota(
     err: str | None = None
     reason_code: str = "server_not_running"
     reason_part: dict[str, Any] | None = None
-    token_to_mask: str | None = None
+    tokens_to_mask: list[str] = []
 
     if _is_windows():
         try:
-            proc = find_antigravity_process_windows()
-            if proc is not None:
-                token_to_mask = proc.csrf_token
-                ports = find_listening_ports_windows(proc.pid)
-                if ports or proc.extension_port:
-                    payload, endpoint, err = _query_process(proc, ports)
-                    if payload is None:
-                        reason_code = "server_no_response"
-                        if err and err != _msg("ag_reason_no_response"):
-                            reason_part = {"key": "ag_reason_query_failed", "args": {"err": mask_token(err, token_to_mask)}}
-                            err = _render_parts([reason_part])
-                        else:
-                            reason_part = {"key": "ag_reason_no_response"}
-                else:
-                    reason_code = "no_listening_ports"
-                    reason_part = {"key": "ag_reason_no_ports"}
-                    err = _msg("ag_reason_no_ports")
+            candidates = _discover_candidates_windows()
+            if candidates:
+                payload, endpoint, q_code, q_part, q_err, q_tokens = _query_candidates(
+                    candidates,
+                    find_listening_ports_windows,
+                )
+                tokens_to_mask.extend(q_tokens)
+                if payload is None:
+                    reason_code = q_code
+                    reason_part = q_part
+                    err = q_err
         except Exception as exc:
             payload = None
             reason_code = "server_no_response"
-            reason_part = {"key": "ag_reason_query_failed", "args": {"err": mask_token(str(exc), token_to_mask)}}
+            reason_part = {"key": "ag_reason_query_failed", "args": {"err": _mask_tokens(str(exc), tokens_to_mask)}}
             err = _render_parts([reason_part])
 
         if payload is None:
@@ -1023,7 +1313,7 @@ def read_antigravity_quota(
                 elif err is None:
                     reason_code = wsl_code or "server_not_running"
                     if isinstance(wsl_err, dict) and wsl_err.get("key"):
-                        reason_part = _mask_part(wsl_err, token_to_mask)
+                        reason_part = _mask_part_tokens(wsl_err, tokens_to_mask)
                         err = _render_parts([reason_part])
                     elif reason_code == "no_listening_ports":
                         reason_part = {"key": "ag_reason_no_ports"}
@@ -1038,7 +1328,7 @@ def read_antigravity_quota(
                             reason_part = {"key": "ag_reason_no_response"}
                         err = _render_parts([reason_part])
                     elif wsl_err and str(wsl_err) != _msg("ag_reason_not_running"):
-                        reason_part = {"key": "ag_reason_wsl_failed", "args": {"err": mask_token(str(wsl_err), token_to_mask)}}
+                        reason_part = {"key": "ag_reason_wsl_failed", "args": {"err": _mask_tokens(str(wsl_err), tokens_to_mask)}}
                         err = _render_parts([reason_part])
                     else:
                         reason_part = {"key": "ag_reason_not_running"}
@@ -1047,35 +1337,20 @@ def read_antigravity_quota(
                 payload = None
                 if err is None:
                     reason_code = "server_not_running"
-                    reason_part = {"key": "ag_reason_wsl_failed", "args": {"err": mask_token(str(exc), token_to_mask)}}
+                    reason_part = {"key": "ag_reason_wsl_failed", "args": {"err": _mask_tokens(str(exc), tokens_to_mask)}}
                     err = _render_parts([reason_part])
     else:
         try:
-            proc = find_antigravity_process_linux()
-            if proc is None:
-                reason_code = "server_not_running"
-                reason_part = {"key": "ag_reason_not_running"}
-                err = _msg("ag_reason_not_running")
-            else:
-                token_to_mask = proc.csrf_token
-                ports = find_listening_ports_linux(proc.pid)
-                if not ports and not proc.extension_port:
-                    reason_code = "no_listening_ports"
-                    reason_part = {"key": "ag_reason_no_ports"}
-                    err = _msg("ag_reason_no_ports")
-                else:
-                    payload, endpoint, err = _query_process(proc, ports)
-                    if payload is None:
-                        reason_code = "server_no_response"
-                        if err and err != _msg("ag_reason_no_response"):
-                            reason_part = {"key": "ag_reason_query_failed", "args": {"err": mask_token(err, token_to_mask)}}
-                            err = _render_parts([reason_part])
-                        else:
-                            reason_part = {"key": "ag_reason_no_response"}
+            candidates = _discover_candidates_linux()
+            payload, endpoint, reason_code, reason_part, err, q_tokens = _query_candidates(
+                candidates,
+                find_listening_ports_linux,
+            )
+            tokens_to_mask.extend(q_tokens)
         except Exception as exc:
             payload = None
             reason_code = "server_no_response"
-            reason_part = {"key": "ag_reason_query_failed", "args": {"err": mask_token(str(exc), token_to_mask)}}
+            reason_part = {"key": "ag_reason_query_failed", "args": {"err": _mask_tokens(str(exc), tokens_to_mask)}}
             err = _render_parts([reason_part])
 
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -1097,8 +1372,8 @@ def read_antigravity_quota(
         return {
             "available": False,
             "reason_code": reason_code,
-            "reason": mask_token(err or _render_parts([reason_part]), token_to_mask),
-            "_reason_parts": [reason_part],
+            "reason": _mask_tokens(err or _render_parts([reason_part]), tokens_to_mask),
+            "_reason_parts": [_mask_part_tokens(reason_part, tokens_to_mask)],
             "read_time_ms": elapsed_ms,
         }
 
@@ -1112,11 +1387,11 @@ def read_antigravity_quota(
             lead_limit=lead_limit,
         )
     except Exception as exc:
-        r_part = {"key": "ag_reason_parse_error", "args": {"err": mask_token(str(exc), token_to_mask)}}
+        r_part = {"key": "ag_reason_parse_error", "args": {"err": _mask_tokens(str(exc), tokens_to_mask)}}
         return {
             "available": False,
             "reason_code": "parse_error",
-            "reason": mask_token(_render_parts([r_part]), token_to_mask),
+            "reason": _mask_tokens(_render_parts([r_part]), tokens_to_mask),
             "_reason_parts": [r_part],
             "read_time_ms": elapsed_ms,
         }

@@ -34,8 +34,8 @@ Pythoni standardteegil põhinev tööriist, mis annab ühe vaate mitme AI-pakkuj
    - Kui värskeimas allikas puudub üks aken, võetakse see värskest varuallikast; kui varuallikat pole, jääb seisuks `unknown` (väravas `null`).
 3. **Antigravity**
    - Küsib töötavalt kohalikult keeleserverilt aadressil `127.0.0.1` (proxy ja HTTP-suunamised on keelatud).
-   - Loeb `--csrf_token` väärtuse ainult mällu; tokenit ega porti ei kirjutata faili, logisse ega veateatesse.
-   - Kuvab alamkogumid (`pools`, nt Gemini, Claude & GPT, Argon) ja hindab piire nende `max` väärtuse järgi.
+   - Alates Antigravity 2.34+ loeb kohalikud avastusandmed (`pid`, `httpsPort`, `httpPort`, `csrfToken`) failidest `~/.gemini/antigravity/daemon/hub_*.json` ainult mällu, kontrollides kohustuslikult, et PID kuulub elavale Antigravity keeleserverile ja vähemalt üks port kuulub täpselt samale PID-ile. Mitme elava instantsi korral proovitakse kandidaate järjekorras (uusim ees) kuni esimese kehtiva kvoodivastuseni; vanemate versioonide varuteena loetakse `--csrf_token` protsessi käsurealt ainult mällu. Tokenit ega porti ei kirjutata faili, logisse ega veateatesse.
+   - Kuvab alamkogumid (`pools`, nt Gemini Models, Claude and GPT models) ja hindab piire nende `max` väärtuse järgi.
    - Kui keeleserver ei tööta, loeb viimase teadaoleva näidu failist `~/.kvoot/kvoot_antigravity_last.json` (üleminekul loeb ka vana `~/.tc-kvoot/kvoot_antigravity_viimane.json` faili).
 
 ## Kasutamine
@@ -109,7 +109,7 @@ Koodi ei ole vaja muuta:
 
 ## Teadaolevad piirid
 
-- **Antigravity:** kasutab dokumenteerimata kohaliku keeleserveri liidest (`RetrieveUserQuotaSummary` jt), mis võib IDE uuendusega muutuda või katki minna.
+- **Antigravity:** kasutab dokumenteerimata kohaliku keeleserveri liidest (`RetrieveUserQuotaSummary` jt), kohalikke avastusfaile (`~/.gemini/antigravity/daemon/hub_*.json`) ja varuteena käsurealippu (`--csrf_token`), mis võivad IDE uuendusega muutuda või katki minna.
 - **Claude `/usage`:** parsib terminali tekstiekraani; kui ekraani vorming muutub, tagastab parser vea või puuduva akna (`unknown`, kood `3`), mitte oletatud numbri.
 - **Windows ↔ WSL:** `claude /usage` eeldab POSIX PTY-d (Windowsis käivitatakse üle `wsl.exe`).
 

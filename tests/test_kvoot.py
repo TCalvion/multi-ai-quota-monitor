@@ -3926,7 +3926,7 @@ assert.strictEqual(s11.document.getElementById("tzCurrent").style.display, "");
             self.assertEqual(loc_ext.astimezone(timezone.utc), u_ext)
 
     def test_version_single_source(self) -> None:
-        self.assertEqual(kvoot.__version__, "4.7")
+        self.assertEqual(kvoot.__version__, "4.8")
         self.assertIn(f"(v{kvoot.__version__})", kvoot.__doc__ or "")
         for lang_code in ("en", "et", "fi"):
             raw = json.loads((ROOT / "lang" / f"{lang_code}.json").read_text(encoding="utf-8"))
@@ -4189,6 +4189,718 @@ assert.strictEqual(s11.document.getElementById("tzCurrent").style.display, "");
             html_text = html_out.read_text(encoding="utf-8")
             self.assertIn("<!DOCTYPE html>", html_text)
             self.assertIn("tzSelect", html_text)
+
+    def test_antigravity_v48_slug_pool_key_and_new_groups(self) -> None:
+        cases = [
+            ("gemini-5h", "Gemini Models", "gemini"),
+            ("gemini-weekly", "Gemini Models", "gemini"),
+            ("", "Gemini Models", "gemini"),
+            ("3p-5h", "Claude and GPT models", "claude_gpt"),
+            ("3p-weekly", "Claude and GPT models", "claude_gpt"),
+            ("", "Claude and GPT models", "claude_gpt"),
+            ("", "GPT models", "claude_gpt"),
+            ("gemini-argon-wtu-weekly", "Gemini 4 Argon", "argon"),
+            ("", "Gemini 4 Argon", "argon"),
+            ("exp-5h", "Experimental Models", "experimental_models"),
+            ("", "!!!", "other"),
+        ]
+        for bucket_id, group_name, expected in cases:
+            self.assertEqual(
+                antigravity_probe._slug_pool_key(bucket_id, group_name),
+                expected,
+                msg=f"bucket_id={bucket_id!r}, group_name={group_name!r}",
+            )
+
+        now = datetime(2026, 11, 29, 15, 35, 0, tzinfo=timezone.utc)
+        tz = kvoot_config.tallinn_tz()
+        payload = {
+            "response": {
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {
+                                "bucketId": "gemini-weekly",
+                                "window": "weekly",
+                                "remainingFraction": 0.79,
+                                "resetTime": "2026-12-05T20:34:24Z",
+                            },
+                            {
+                                "bucketId": "gemini-5h",
+                                "window": "5h",
+                                "remainingFraction": 0.69,
+                                "resetTime": "2026-11-29T18:57:19Z",
+                            },
+                        ],
+                    },
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {
+                                "bucketId": "3p-weekly",
+                                "window": "weekly",
+                                "remainingFraction": 1.0,
+                            },
+                            {
+                                "bucketId": "3p-5h",
+                                "window": "5h",
+                                "remainingFraction": 1.0,
+                            },
+                        ],
+                    },
+                    {
+                        "displayName": "Gemini 4 Argon",
+                        "buckets": [],
+                    },
+                ]
+            }
+        }
+        parsed = antigravity_probe.parse_antigravity_response(
+            payload,
+            now,
+            tz,
+            endpoint=antigravity_probe.ENDPOINTS[0],
+        )
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(set(parsed["pools"].keys()), {"gemini", "claude_gpt"})
+        self.assertNotIn("argon", parsed["pools"])
+        self.assertEqual(parsed["pools"]["gemini"]["window_5h"]["used"], 31.0)
+        self.assertEqual(parsed["pools"]["gemini"]["window_weekly"]["used"], 21.0)
+        self.assertEqual(parsed["pools"]["claude_gpt"]["window_5h"]["used"], 0.0)
+        self.assertEqual(parsed["pools"]["claude_gpt"]["window_weekly"]["used"], 0.0)
+
+        # Tundmatu rühm säilitab oma displayName'i ja saab slug-võtme
+        payload_unknown = {
+            "response": {
+                "groups": [
+                    *payload["response"]["groups"][:2],
+                    {
+                        "displayName": "Research Preview",
+                        "buckets": [
+                            {
+                                "bucketId": "rp-5h",
+                                "window": "5h",
+                                "remainingFraction": 0.5,
+                                "resetTime": "2026-11-29T20:00:00Z",
+                            }
+                        ],
+                    },
+                ]
+            }
+        }
+        parsed_u = antigravity_probe.parse_antigravity_response(payload_unknown, now, tz)
+        self.assertIsNotNone(parsed_u)
+        assert parsed_u is not None
+        self.assertIn("research_preview", parsed_u["pools"])
+        self.assertEqual(parsed_u["pools"]["research_preview"]["name"], "Research Preview")
+        self.assertEqual(parsed_u["pools"]["research_preview"]["window_5h"]["used"], 50.0)
+
+    def test_antigravity_v48_cache_replaces_old_argon(self) -> None:
+        t0 = datetime(2026, 11, 29, 15, 40, 0, tzinfo=timezone.utc)
+        tz = kvoot_config.tallinn_tz()
+        old_cache_payload = {
+            "written_at": "2026-11-21T01:12:09+00:00",
+            "pools": {
+                "gemini": {
+                    "name": "Gemini Models",
+                    "window_5h": {"used": 5.0, "resets_at": "2026-11-21T08:12:10+02:00", "reset": True},
+                    "window_weekly": {"used": 10.0, "resets_at": "2026-11-25T08:21:26+02:00", "reset": True},
+                },
+                "claude_gpt": {
+                    "name": "Claude and GPT models",
+                    "window_5h": {"used": 0.0, "resets_at": "2026-11-21T08:12:10+02:00", "reset": True},
+                    "window_weekly": {"used": 0.0, "resets_at": "2026-11-28T03:12:10+02:00", "reset": True},
+                },
+                "argon": {
+                    "name": "Gemini 4 Argon",
+                    "window_5h": None,
+                    "window_weekly": {"used": 40.0, "resets_at": "2026-11-28T03:12:10+02:00", "reset": True},
+                },
+            },
+        }
+        new_live_payload = {
+            "response": {
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {
+                                "bucketId": "gemini-5h",
+                                "window": "5h",
+                                "remainingFraction": 0.69,
+                                "resetTime": "2026-11-29T18:57:19Z",
+                            },
+                            {
+                                "bucketId": "gemini-weekly",
+                                "window": "weekly",
+                                "remainingFraction": 0.79,
+                                "resetTime": "2026-12-05T20:34:24Z",
+                            },
+                        ],
+                    },
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0},
+                            {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0},
+                        ],
+                    },
+                ]
+            }
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_file = Path(tmp) / "kvoot_antigravity_last.json"
+            cache_file.write_text(json.dumps(old_cache_payload), encoding="utf-8")
+
+            # Enne uut näitu on vanas vahemälus Argon alles
+            res_before = antigravity_probe.read_antigravity_quota(now=t0, tz=tz, cache_path=cache_file)
+            self.assertEqual(res_before["source_location"], "last_known")
+            self.assertIn("argon", res_before["pools"])
+
+            # Uus päris näit ilma Argonita asendab vahemälu tervikuna
+            fake_proc = antigravity_probe.AntigravityProcess(
+                pid=665572,
+                csrf_token="SYNTH-HUB-TOKEN-V48",
+                extension_port=36799,
+                koht="wsl",
+                https_port=42959,
+            )
+            with mock.patch.object(antigravity_probe, "find_antigravity_process_linux", return_value=fake_proc):
+                with mock.patch.object(antigravity_probe, "find_antigravity_process_windows", return_value=fake_proc):
+                    with mock.patch.object(antigravity_probe, "find_listening_ports_linux", return_value=[42959, 36799]):
+                        with mock.patch.object(antigravity_probe, "find_listening_ports_windows", return_value=[42959, 36799]):
+                            with mock.patch.object(
+                                antigravity_probe,
+                                "_query_process",
+                                return_value=(new_live_payload, antigravity_probe.ENDPOINTS[0], None),
+                            ):
+                                res_live = antigravity_probe.read_antigravity_quota(now=t0, tz=tz, cache_path=cache_file)
+
+            self.assertTrue(res_live["available"])
+            self.assertEqual(res_live["source_location"], "language_server")
+            self.assertEqual(set(res_live["pools"].keys()), {"gemini", "claude_gpt"})
+            self.assertNotIn("argon", res_live["pools"])
+
+            saved_cache = json.loads(cache_file.read_text(encoding="utf-8"))
+            self.assertEqual(set(saved_cache["pools"].keys()), {"gemini", "claude_gpt"})
+            self.assertNotIn("argon", saved_cache["pools"])
+
+            # Kui keeleserver hiljem sulgub, ei tohi vana Argon tagasi ilmuda ei JSON-i ega HTML-i
+            res_after_cache = antigravity_probe.read_antigravity_quota(
+                now=t0 + timedelta(minutes=10),
+                tz=tz,
+                cache_path=cache_file,
+            )
+            self.assertEqual(res_after_cache["source_location"], "last_known")
+            self.assertEqual(set(res_after_cache["pools"].keys()), {"gemini", "claude_gpt"})
+            self.assertNotIn("argon", res_after_cache["pools"])
+
+            rep = kvoot.build_quota_report(now=t0, antigravity_reader=lambda: res_live)
+            html_out = kvoot.render_html(rep, now=t0)
+            self.assertIn("Gemini Models", html_out)
+            self.assertIn("Claude and GPT models", html_out)
+            self.assertNotIn("Gemini 4 Argon", html_out)
+
+    def test_antigravity_v48_daemon_hub_discovery_linux_and_windows(self) -> None:
+        tok_alive = "SYNTH-DAEMON-TOKEN-ALIVE-48"
+        tok_dead = "SYNTH-DAEMON-TOKEN-DEAD-00"
+        tok_other = "SYNTH-DAEMON-TOKEN-OTHER-99"
+
+        # mask_token peab peitma ka JSON csrfToken mustri
+        masked = antigravity_probe.mask_token(f'{{"csrfToken": "{tok_alive}"}}')
+        self.assertNotIn(tok_alive, masked)
+        self.assertIn("***", masked)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc_dir = root / "proc"
+            daemon_dir = root / "daemon"
+            proc_dir.mkdir()
+            daemon_dir.mkdir()
+
+            # 1) Surnud PID (puudub /proc all)
+            (daemon_dir / "hub_35969.json").write_text(
+                json.dumps({"pid": 167191, "httpsPort": 41633, "httpPort": 35969, "lsVersion": "2.32.1", "csrfToken": tok_dead}),
+                encoding="utf-8",
+            )
+            # 2) Taaskasutatud PID (mitte Antigravity protsess)
+            other_pid_dir = proc_dir / "293154"
+            other_pid_dir.mkdir()
+            (other_pid_dir / "cmdline").write_bytes(b"/usr/bin/python3\x00server.py\x00")
+            (daemon_dir / "hub_39499.json").write_text(
+                json.dumps({"pid": 293154, "httpsPort": 38435, "httpPort": 39499, "lsVersion": "2.33.0", "csrfToken": tok_other}),
+                encoding="utf-8",
+            )
+            # 3) Elus Antigravity >= 2.34 --standalone protsess ilma --csrf_token liputa käsureal
+            alive_pid_dir = proc_dir / "665572"
+            alive_pid_dir.mkdir()
+            (alive_pid_dir / "cmdline").write_bytes(
+                b"/home/alice/.antigravity-server/bin/2.36.0/language_server\x00"
+                b"--standalone\x00--override_ide_name\x00antigravity\x00--subclient_type\x00hub\x00"
+                b"--https_server_port\x000\x00--app_data_dir\x00antigravity\x00"
+            )
+            (daemon_dir / "hub_36799.json").write_text(
+                json.dumps({"pid": 665572, "httpsPort": 42959, "httpPort": 36799, "lsVersion": "2.36.0", "csrfToken": tok_alive}),
+                encoding="utf-8",
+            )
+
+            self._anti_linux_patch.stop()
+            try:
+                with mock.patch.object(
+                    antigravity_probe,
+                    "find_listening_ports_linux",
+                    side_effect=lambda pid, proc_dir="/proc": [42959, 36799] if pid == 665572 else [],
+                ):
+                    proc_linux = antigravity_probe.find_antigravity_process_linux(
+                        proc_dir=proc_dir,
+                        daemon_dir=daemon_dir,
+                    )
+            finally:
+                self._anti_linux_patch.start()
+
+            self.assertIsNotNone(proc_linux)
+            assert proc_linux is not None
+            self.assertEqual(proc_linux.pid, 665572)
+            self.assertEqual(proc_linux.csrf_token, tok_alive)
+            self.assertEqual(proc_linux.https_port, 42959)
+            self.assertEqual(proc_linux.extension_port, 36799)
+            self.assertEqual(proc_linux.koht, "wsl")
+
+            # Windowsi daemon/hub_*.json + elus language_server_windows_x64.exe (ilma --csrf_token liputa)
+            win_daemon = root / "win_daemon"
+            win_daemon.mkdir()
+            (win_daemon / "hub_55319.json").write_text(
+                json.dumps({"pid": 21636, "httpsPort": 55318, "httpPort": 55319, "csrfToken": tok_dead}),
+                encoding="utf-8",
+            )
+            (win_daemon / "hub_61234.json").write_text(
+                json.dumps({"pid": 44556, "httpsPort": 61233, "httpPort": 61234, "csrfToken": tok_alive}),
+                encoding="utf-8",
+            )
+            win_rows = [
+                {
+                    "ProcessId": 21636,
+                    "Name": "wsl.exe",
+                    "CommandLine": "wsl.exe -d Ubuntu --exec language_server --standalone --app_data_dir antigravity",
+                },
+                {
+                    "ProcessId": 44556,
+                    "Name": "language_server_windows_x64.exe",
+                    "CommandLine": r"C:\Users\alice\AppData\Local\Programs\antigravity\language_server_windows_x64.exe --standalone --app_data_dir antigravity",
+                },
+            ]
+            fake_ps = subprocess.CompletedProcess(
+                args=["powershell.exe"],
+                returncode=0,
+                stdout=json.dumps(win_rows),
+                stderr="",
+            )
+            self._anti_win_patch.stop()
+            try:
+                with mock.patch.object(antigravity_probe.subprocess, "run", return_value=fake_ps):
+                    with mock.patch.object(
+                        antigravity_probe,
+                        "find_listening_ports_windows",
+                        side_effect=lambda pid: [61233, 61234] if pid == 44556 else [],
+                    ):
+                        proc_win = antigravity_probe.find_antigravity_process_windows(daemon_dir=win_daemon)
+            finally:
+                self._anti_win_patch.start()
+
+            self.assertIsNotNone(proc_win)
+            assert proc_win is not None
+            self.assertEqual(proc_win.pid, 44556)
+            self.assertEqual(proc_win.csrf_token, tok_alive)
+            self.assertEqual(proc_win.https_port, 61233)
+            self.assertEqual(proc_win.extension_port, 61234)
+            self.assertEqual(proc_win.koht, "windows")
+
+        # _query_process küsib httpPort (extension_port) kaudu 127.0.0.1 vastu, kui httpsPort ei vasta
+        received_headers: list[str | None] = []
+        ok_body = json.dumps(
+            {
+                "response": {
+                    "groups": [
+                        {
+                            "displayName": "Gemini Models",
+                            "buckets": [
+                                {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.75}
+                            ],
+                        }
+                    ]
+                }
+            }
+        ).encode("utf-8")
+
+        class LocalQuotaHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                received_headers.append(self.headers.get("X-Codeium-Csrf-Token"))
+                if self.headers.get("X-Codeium-Csrf-Token") != tok_alive:
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(ok_body)
+
+        srv = HTTPServer(("127.0.0.1", 0), LocalQuotaHandler)
+        http_port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            proc_local = antigravity_probe.AntigravityProcess(
+                pid=999,
+                csrf_token=tok_alive,
+                extension_port=http_port,
+                koht="wsl",
+                https_port=None,
+            )
+            data, ep, err = antigravity_probe._query_process(proc_local, [])
+            self.assertIsNone(err)
+            self.assertEqual(ep, antigravity_probe.ENDPOINTS[0])
+            self.assertIsNotNone(data)
+            self.assertEqual(received_headers, [tok_alive])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_antigravity_v48_sol01_reused_pid_port_mismatch_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc_dir = root / "proc"
+            daemon_linux = root / "daemon-linux"
+            daemon_win = root / "daemon-win"
+            proc_dir.mkdir()
+            daemon_linux.mkdir()
+            daemon_win.mkdir()
+
+            # Linux/WSL: vana hub-fail + sama PID-i (111) saanud uus Antigravity protsess, pordid ei klapi
+            pid_l = 111
+            pdir = proc_dir / str(pid_l)
+            pdir.mkdir()
+            (pdir / "cmdline").write_bytes(
+                b"/home/alice/.antigravity-server/bin/new/language_server\x00"
+                b"--standalone\x00--app_data_dir\x00antigravity\x00"
+            )
+            (daemon_linux / "hub_4444.json").write_text(
+                json.dumps(
+                    {
+                        "pid": pid_l,
+                        "httpsPort": 4443,
+                        "httpPort": 4444,
+                        "csrfToken": "SYNTH-STALE-HUB-LINUX",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            self._anti_linux_patch.stop()
+            try:
+                # Teised pordid -> tagasi lükatud
+                with mock.patch.object(antigravity_probe, "find_listening_ports_linux", return_value=[9999]):
+                    self.assertIsNone(antigravity_probe.find_antigravity_process_linux(proc_dir, daemon_linux))
+                    self.assertEqual(antigravity_probe.find_antigravity_processes_linux(proc_dir, daemon_linux), [])
+                # Kontrollimatud/tühjad pordid -> samuti tagasi lükatud
+                with mock.patch.object(antigravity_probe, "find_listening_ports_linux", return_value=[]):
+                    self.assertIsNone(antigravity_probe.find_antigravity_process_linux(proc_dir, daemon_linux))
+                # Ainult httpPort sobib -> valitakse ainult httpPort, võõras httpsPort jääb None
+                with mock.patch.object(antigravity_probe, "find_listening_ports_linux", return_value=[4444]):
+                    partial = antigravity_probe.find_antigravity_process_linux(proc_dir, daemon_linux)
+                    self.assertIsNotNone(partial)
+                    assert partial is not None
+                    self.assertIsNone(partial.https_port)
+                    self.assertEqual(partial.extension_port, 4444)
+            finally:
+                self._anti_linux_patch.start()
+
+            # Windows: vana hub-fail + sama PID-i (222) saanud uus Antigravity protsess, pordid ei klapi
+            pid_w = 222
+            (daemon_win / "hub_5555.json").write_text(
+                json.dumps(
+                    {
+                        "pid": pid_w,
+                        "httpsPort": 5554,
+                        "httpPort": 5555,
+                        "csrfToken": "SYNTH-STALE-HUB-WIN",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rows = [
+                {
+                    "ProcessId": pid_w,
+                    "Name": "language_server_windows_x64.exe",
+                    "CommandLine": r"C:\Program Files\Antigravity\language_server_windows_x64.exe --standalone --app_data_dir antigravity",
+                }
+            ]
+            fake_ps = subprocess.CompletedProcess(
+                args=["powershell.exe"], returncode=0, stdout=json.dumps(rows), stderr=""
+            )
+            self._anti_win_patch.stop()
+            try:
+                with mock.patch.object(antigravity_probe.subprocess, "run", return_value=fake_ps):
+                    with mock.patch.object(antigravity_probe, "find_listening_ports_windows", return_value=[8888]):
+                        self.assertIsNone(antigravity_probe.find_antigravity_process_windows(daemon_win))
+                        self.assertEqual(antigravity_probe.find_antigravity_processes_windows(daemon_win), [])
+                    with mock.patch.object(antigravity_probe, "find_listening_ports_windows", return_value=[]):
+                        self.assertIsNone(antigravity_probe.find_antigravity_process_windows(daemon_win))
+            finally:
+                self._anti_win_patch.start()
+
+    def test_antigravity_v48_sol02_multi_instance_failover_and_legacy_order(self) -> None:
+        now = datetime(2026, 11, 29, 18, 0, tzinfo=timezone.utc)
+        tz = kvoot_config.tallinn_tz()
+        ok_payload = {
+            "response": {
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.72}
+                        ],
+                    }
+                ]
+            }
+        }
+
+        def add_hub_proc(proc_dir: Path, daemon_dir: Path, pid: int, port: int, mtime: float) -> None:
+            p = proc_dir / str(pid)
+            p.mkdir()
+            (p / "cmdline").write_bytes(
+                b"/home/alice/.antigravity-server/bin/2.36/language_server\x00"
+                b"--standalone\x00--app_data_dir\x00antigravity\x00"
+            )
+            fp = daemon_dir / f"hub_{port}.json"
+            fp.write_text(
+                json.dumps(
+                    {
+                        "pid": pid,
+                        "httpsPort": port - 1,
+                        "httpPort": port,
+                        "csrfToken": f"SYNTH-FAILOVER-TOKEN-{pid}",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.utime(fp, (mtime, mtime))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc_dir = root / "proc"
+            daemon_dir = root / "daemon"
+            proc_dir.mkdir()
+            daemon_dir.mkdir()
+            add_hub_proc(proc_dir, daemon_dir, 301, 4301, 1000.0)
+            add_hub_proc(proc_dir, daemon_dir, 302, 4302, 2000.0)
+            # Legacy käsurea-protsess peab jääma valideeritud hub-kandidaatide järele
+            p_legacy = proc_dir / "300"
+            p_legacy.mkdir()
+            (p_legacy / "cmdline").write_bytes(
+                b"/home/alice/.antigravity-server/bin/2.33/language_server\x00"
+                b"--app_data_dir\x00antigravity\x00--csrf_token\x00SYNTH-LEGACY-300\x00"
+                b"--extension_server_port\x004300\x00"
+            )
+
+            port_map = {302: [4301, 4302], 301: [4300, 4301], 300: [4299, 4300]}
+
+            def fake_ports(pid: int, proc_dir: Path | str = "/proc") -> list[int]:
+                return list(port_map.get(pid, []))
+
+            # Kontrolli kandidaatide järjekorda: [302 (uusim hub), 301 (vanem hub), 300 (legacy)]
+            with mock.patch.object(antigravity_probe, "find_listening_ports_linux", side_effect=fake_ports):
+                ordered = antigravity_probe.find_antigravity_processes_linux(proc_dir, daemon_dir)
+            self.assertEqual([p.pid for p in ordered], [302, 301, 300])
+
+            # Vana vahemälu on olemas — failover peab leidma elava 301, mitte minema last_known peale
+            cache_file = root / "kvoot_antigravity_last.json"
+            cache_file.write_text(
+                json.dumps(
+                    {
+                        "written_at": "2026-11-21T01:12:09+00:00",
+                        "pools": {
+                            "gemini": {
+                                "name": "Gemini Models",
+                                "window_5h": {"used": 1.0, "resets_at": None, "reset": False},
+                                "window_weekly": None,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 1) Uusim hub (302) annab HTTP 401/timeout, järgmine hub (301) vastab -> language_server
+            queried_1: list[int] = []
+
+            def query_1(proc: antigravity_probe.AntigravityProcess, _ports: list[int]):
+                queried_1.append(proc.pid)
+                if proc.pid == 302:
+                    return None, None, "HTTP 401 (RetrieveUserQuotaSummary)"
+                if proc.pid == 301:
+                    return ok_payload, antigravity_probe.ENDPOINTS[0], None
+                return None, None, "unexpected"
+
+            self._anti_linux_patch.stop()
+            orig_find_linux = antigravity_probe.find_antigravity_process_linux
+            try:
+                with mock.patch.object(
+                    antigravity_probe,
+                    "find_antigravity_process_linux",
+                    side_effect=lambda: orig_find_linux(proc_dir, daemon_dir),
+                ), mock.patch.object(
+                    antigravity_probe, "find_listening_ports_linux", side_effect=fake_ports
+                ), mock.patch.object(
+                    antigravity_probe, "_query_process", side_effect=query_1
+                ), mock.patch.object(
+                    antigravity_probe, "_is_windows", return_value=False
+                ):
+                    res_1 = antigravity_probe.read_antigravity_quota(now=now, tz=tz, cache_path=cache_file)
+                    raw_res = antigravity_probe._probe_raw_posix()
+            finally:
+                self._anti_linux_patch.start()
+
+            self.assertEqual(queried_1, [302, 301, 302, 301])
+            self.assertTrue(res_1["available"])
+            self.assertEqual(res_1["source_location"], "language_server")
+            self.assertEqual(res_1["pools"]["gemini"]["window_5h"]["used"], 28.0)
+            self.assertTrue(raw_res["ok"])
+
+            # 2) Mõlemad hub-id (302, 301) ebaõnnestuvad -> legacy 300 vastab -> language_server
+            queried_2: list[int] = []
+
+            def query_2(proc: antigravity_probe.AntigravityProcess, _ports: list[int]):
+                queried_2.append(proc.pid)
+                if proc.pid == 300:
+                    return ok_payload, antigravity_probe.ENDPOINTS[0], None
+                return None, None, f"timeout for {proc.csrf_token}"
+
+            self._anti_linux_patch.stop()
+            try:
+                with mock.patch.object(
+                    antigravity_probe,
+                    "find_antigravity_process_linux",
+                    side_effect=lambda: orig_find_linux(proc_dir, daemon_dir),
+                ), mock.patch.object(
+                    antigravity_probe, "find_listening_ports_linux", side_effect=fake_ports
+                ), mock.patch.object(
+                    antigravity_probe, "_query_process", side_effect=query_2
+                ), mock.patch.object(
+                    antigravity_probe, "_is_windows", return_value=False
+                ):
+                    res_2 = antigravity_probe.read_antigravity_quota(now=now, tz=tz, cache_path=root / "no-cache.json")
+            finally:
+                self._anti_linux_patch.start()
+
+            self.assertEqual(queried_2, [302, 301, 300])
+            self.assertTrue(res_2["available"])
+            self.assertEqual(res_2["source_location"], "language_server")
+
+            # 3) Kui kõik kandidaadid ebaõnnestuvad, peavad kõigi proovitud kandidaatide tokenid olema maskitud
+            self._anti_linux_patch.stop()
+            try:
+                with mock.patch.object(
+                    antigravity_probe,
+                    "find_antigravity_process_linux",
+                    side_effect=lambda: orig_find_linux(proc_dir, daemon_dir),
+                ), mock.patch.object(
+                    antigravity_probe, "find_listening_ports_linux", side_effect=fake_ports
+                ), mock.patch.object(
+                    antigravity_probe,
+                    "_query_process",
+                    side_effect=lambda p, _ps: (None, None, f"err {p.csrf_token}"),
+                ), mock.patch.object(
+                    antigravity_probe, "_is_windows", return_value=False
+                ):
+                    res_fail = antigravity_probe.read_antigravity_quota(now=now, tz=tz, cache_path=root / "no-cache2.json")
+            finally:
+                self._anti_linux_patch.start()
+
+            self.assertFalse(res_fail["available"])
+            for tok in ("SYNTH-FAILOVER-TOKEN-302", "SYNTH-FAILOVER-TOKEN-301", "SYNTH-LEGACY-300"):
+                self.assertNotIn(tok, res_fail["reason"])
+
+            # 4) Windowsi multi-instance failover (402 uuem ebaõnnestub -> 401 vanem vastab)
+            win_daemon = root / "win-daemon"
+            win_daemon.mkdir()
+            for pid_w, port_w, mt in ((401, 5401, 1000.0), (402, 5402, 2000.0)):
+                fp = win_daemon / f"hub_{port_w}.json"
+                fp.write_text(
+                    json.dumps(
+                        {
+                            "pid": pid_w,
+                            "httpsPort": port_w - 1,
+                            "httpPort": port_w,
+                            "csrfToken": f"SYNTH-WIN-TOK-{pid_w}",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                os.utime(fp, (mt, mt))
+            win_rows = [
+                {
+                    "ProcessId": 401,
+                    "Name": "language_server_windows_x64.exe",
+                    "CommandLine": r"C:\Program Files\Antigravity\language_server_windows_x64.exe --standalone --app_data_dir antigravity",
+                },
+                {
+                    "ProcessId": 402,
+                    "Name": "language_server_windows_x64.exe",
+                    "CommandLine": r"C:\Program Files\Antigravity\language_server_windows_x64.exe --standalone --app_data_dir antigravity",
+                },
+            ]
+            fake_ps = subprocess.CompletedProcess(
+                args=["powershell.exe"], returncode=0, stdout=json.dumps(win_rows), stderr=""
+            )
+            queried_win: list[int] = []
+
+            def win_ports(pid: int) -> list[int]:
+                return [5400, 5401] if pid == 401 else [5401, 5402]
+
+            def query_win(proc: antigravity_probe.AntigravityProcess, _ports: list[int]):
+                queried_win.append(proc.pid)
+                if proc.pid == 402:
+                    return None, None, "HTTP 401 (RetrieveUserQuotaSummary)"
+                return ok_payload, antigravity_probe.ENDPOINTS[0], None
+
+            self._anti_win_patch.stop()
+            orig_find_win = antigravity_probe.find_antigravity_process_windows
+            try:
+                with mock.patch.object(antigravity_probe, "_is_windows", return_value=True), mock.patch.object(
+                    antigravity_probe.subprocess, "run", return_value=fake_ps
+                ), mock.patch.object(
+                    antigravity_probe,
+                    "find_antigravity_process_windows",
+                    side_effect=lambda: orig_find_win(win_daemon),
+                ), mock.patch.object(
+                    antigravity_probe, "find_listening_ports_windows", side_effect=win_ports
+                ), mock.patch.object(
+                    antigravity_probe, "_query_process", side_effect=query_win
+                ):
+                    res_win = antigravity_probe.read_antigravity_quota(now=now, tz=tz, cache_path=root / "win-cache.json")
+            finally:
+                self._anti_win_patch.start()
+
+            self.assertEqual(queried_win, [402, 401])
+            self.assertTrue(res_win["available"])
+            self.assertEqual(res_win["source_location"], "language_server")
+
+    def test_antigravity_v48_sol03_readme_and_docstring_hub_docs(self) -> None:
+        doc = antigravity_probe.__doc__ or ""
+        self.assertIn("hub_*.json", doc)
+        self.assertIn("daemon", doc)
+        for fname in ("README.md", "README.et.md"):
+            text = (ROOT / fname).read_text(encoding="utf-8")
+            self.assertIn("hub_*.json", text, msg=f"Missing hub_*.json docs in {fname}")
+            self.assertIn("daemon", text, msg=f"Missing daemon docs in {fname}")
+            self.assertIn("--csrf_token", text, msg=f"Missing legacy --csrf_token fallback docs in {fname}")
 
 
 if __name__ == "__main__":
